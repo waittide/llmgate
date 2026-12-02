@@ -1,25 +1,13 @@
 name: build
 
 # 触发方式：
-#   - push 到 main / 任意 PR：多平台构建并上传产物（可随时下载验证）
-#   - push v* 标签：构建后发布 GitHub Release
-#       · 日期标签 v2026.09.17（每日快照）发布为 pre-release
-#       · 语义化标签 v0.2.0（人工维护的里程碑）发布为正式 Release，成为 Latest
-#   - 每天 00:00（北京时间）：自动构建并发布当日快照，见下方 schedule
-#   - 手动：Actions 页面点 “Run workflow”
-#
-# 每日快照与发布都在本工作流内完成，因此全程只需默认的 GITHUB_TOKEN：
-# GitHub 为防止递归触发，GITHUB_TOKEN 产生的 push 事件不会启动新工作流，
-# 但这里根本不依赖「用标签去触发另一个工作流」，所以不受该限制影响，无需 PAT。
+#   - push v* 标签：构建多平台二进制、推送多架构 Docker 镜像并发布 GitHub Release
+#       · 日期标签 v2026.09.17 发布为 pre-release
+#       · 语义化标签 v0.2.0 发布为正式 Release，成为 Latest
+#   - 手动：Actions 页面点 “Run workflow”（在 v* 标签上运行时执行完整发布）
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-  schedule:
-    # cron 用 UTC：16:00 UTC == 次日 00:00 (UTC+8)。
-    # 该时刻处于下班时段，不产生落在 07:00-20:00 工作时间的发布记录。
-    - cron: "0 16 * * *"
   workflow_dispatch:
 
 permissions:
@@ -143,7 +131,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: meta
-    if: needs.meta.outputs.skip != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.meta.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -151,19 +139,20 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+            artifact_name: llmgate-x86_64-unknown-linux-gnu
           - name: linux-aarch64
             os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-          - name: macos-aarch64
+            targets: aarch64-unknown-linux-gnu
+            artifact_name: llmgate-aarch64-unknown-linux-gnu
+          - name: macos
             os: macos-14
-            target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-14
-            target: x86_64-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            artifact_name: llmgate-macos
           - name: windows-x86_64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
+            artifact_name: llmgate-x86_64-pc-windows-msvc
 
     steps:
       - uses: actions/checkout@v7
@@ -188,41 +177,42 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
 
-      - name: 构建 llmgate
+      - name: 构建并打包 llmgate
+        shell: bash
         env:
           # 由根目录 build.rs 透传给 rustc，成为二进制自报的版本号
           LLMGATE_BUILD_VERSION: ${{ needs.meta.outputs.build_version }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: 打包
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           VERSION: ${{ needs.meta.outputs.artifact_version }}
         run: |
           set -euo pipefail
-          pkg="llmgate-${VERSION}-${TARGET}"
-          bin="target/${TARGET}/release/lg"
-          [ "${RUNNER_OS}" = "Windows" ] && bin="${bin}.exe"
+          IFS=',' read -ra TARGET_LIST <<< "${TARGETS}"
+          for target in "${TARGET_LIST[@]}"; do
+            echo "=== 构建 ${target} ==="
+            cargo build --release --locked --target "${target}"
+            pkg="llmgate-${VERSION}-${target}"
+            bin="target/${target}/release/lg"
+            [ "${RUNNER_OS}" = "Windows" ] && bin="${bin}.exe"
 
-          mkdir -p "dist/${pkg}"
-          cp "${bin}" README.md LICENSE "dist/${pkg}/"
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            (cd dist && 7z a "${pkg}.zip" "${pkg}" >/dev/null)
-          else
-            (cd dist && tar czf "${pkg}.tar.gz" "${pkg}")
-          fi
-          rm -rf "dist/${pkg}"
+            mkdir -p "dist/${pkg}"
+            cp "${bin}" README.md LICENSE "dist/${pkg}/"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              (cd dist && 7z a "${pkg}.zip" "${pkg}" >/dev/null)
+            else
+              (cd dist && tar czf "${pkg}.tar.gz" "${pkg}")
+            fi
+            rm -rf "dist/${pkg}"
+          done
           ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: llmgate-${{ matrix.target }}
+          name: ${{ matrix.artifact_name }}
           path: dist/*
           if-no-files-found: error
 
@@ -238,9 +228,9 @@ jobs:
   docker:
     name: 组装并推送 Docker 镜像
     needs: [meta, build]
-    # 只有每日快照会在构建输入没变时把 image_changed 置 false（其余事件恒为 true）
     if: |
-      needs.meta.outputs.skip != 'true'
+      startsWith(github.ref, 'refs/tags/v')
+      && needs.meta.outputs.skip != 'true'
       && needs.meta.outputs.image_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -341,7 +331,7 @@ jobs:
   release:
     name: 发布 Release
     needs: [meta, build]
-    if: needs.meta.outputs.release == 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.meta.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
